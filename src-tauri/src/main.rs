@@ -15,11 +15,22 @@
 //   - 在 invoke_handler 中追加 copy_file_to_clipboard (系统剪贴板写入文件路径).
 //
 // macOS 文件打开 (md/markdown) 增量:
-//   - 启动时把 std::env::args() 中第一个 .md 路径作为 "启动文件", 在 setup 钩子里
-//     cache 到 tauri::State<PendingOpen>. 由 frontend 启动后通过 listen("kite://open-file")
-//     主动 invoke 拉取 (GET_OPEN_FILE), 拉完即清, 避免二次加载.
+//   - 启动时把 std::env::args() 中第一个 .md 路径作为 "启动文件", cache 到
+//     tauri::State<PendingOpen>. 由 frontend 启动后通过 listen("kite://open-file")
+//     主动 invoke 拉取, 拉完即清, 避免二次加载.
 //   - .run() 闭包接管 RunEvent::Opened { urls } (macOS 应用已运行时被 Finder 重新
 //     打开), 同样 cache + emit("kite://open-file"), 让前端实时加载.
+//
+// T30 (R-36) 多窗口 + 冷启动确定性链增量:
+//   - OS 级打开 (冷启动 argv / macOS Opened / Windows·Linux single-instance 转发)
+//     统一走 services::file_windows::route_open:
+//       * 冷启动窗口期 (main 前端尚未 pull) → 写 main 的 per-window pending +
+//         emit_to("main") (旧全局 emit 已被删除, 否则所有窗口都会替换成同一文件);
+//       * 热启动 → 每文件新建 doc-{n} 窗口 / 同路径已有窗口 → focus.
+//   - 冷启动 argv 不再 take(1): 全部 md 参数由 markdown_args 提取, 第一个路由到
+//     main 窗口 pending, 其余在 setup 钩子逐个建文档窗口 (Windows 多选双击).
+//   - Windows / Linux 注册 tauri-plugin-single-instance 作为**第一个** plugin:
+//     第二次双击转发 argv 给运行中的实例并退出, 不再起第二个进程 (cfg 闸控).
 //
 // 注释:
 // - 因为 main.rs 是独立二进制 (Cargo.toml `[[bin]]`), 通过 kite_lib::commands
@@ -29,38 +40,56 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
-
 use kite_lib::commands;
-use kite_lib::pending_open::{is_markdown_path, PendingOpen};
+use kite_lib::pending_open::{
+    is_markdown_path, markdown_args, split_cold_start_paths, PendingOpen,
+};
 use kite_lib::services::favorites as favorites_svc;
+use kite_lib::services::file_windows;
 use kite_lib::services::recent_dirs as recent_dirs_svc;
 use kite_lib::services::recent_files as recent_svc;
-// macOS / iOS / Android 专属: RunEvent::Opened 变体在这些平台才存在;
-// Emitter 在 on_opened 内部 emit 时使用. 都用 #[cfg] 隔离, 避免非这些平台
-// 出现 unused import 警告.
+// macOS / iOS / Android 专属: RunEvent::Opened 变体在这些平台才存在,
+// 用 #[cfg] 隔离, 避免非这些平台出现 unused import 警告.
 use tauri::Manager;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
-use tauri::{Emitter as _, RunEvent};
+use tauri::RunEvent;
+// Windows / Linux 专属: single-instance 回调里把 argv 转成 PathBuf.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::path::PathBuf;
 
 fn main() {
-    // 冷启动 argv: argv[0] = 二进制自身, argv[1] = 路径 (macOS Finder 双击时传入).
-    // 注意: 多个文件多窗口的 case macOS 不会传, 我们只关心单文件.
+    // T30 (R-36): 冷启动 argv 多文件 — markdown_args 提取全部 md 路径 (过滤 flag / 非 md),
+    // 第一个写 main 窗口的 pending (D1: 避免启动出现空主页+文档窗并排),
+    // 其余在 setup 钩子里逐个建文档窗口.
+    // 顺带覆盖 Windows 冷启动双击 (shell 把文件路径传进 argv) 与 `open -a --args`.
+    let (first_path, extra_paths) = split_cold_start_paths(markdown_args(std::env::args().skip(1)));
     let pending = PendingOpen::default();
-    for arg in std::env::args().skip(1).take(1) {
-        if is_markdown_path(&arg) {
-            pending.set(PathBuf::from(arg));
-            break;
-        }
+    if let Some(first) = first_path {
+        // T30 修复: 首文件占冷槽并置 cold_main_served — 冷窗口期内若又有 OS 级打开
+        // (single-instance 转发 / macOS Opened), 不再覆盖 argv 首文件, 改走新建窗口.
+        let _ = pending.try_claim_cold_main(first);
     }
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // T30 (R-36) D6: single-instance 必须最先注册 — 它要在其他插件/窗口初始化之前
+    // 完成「是否已有实例」判定. Windows / Linux 热启动再次双击时, 第二个进程把 argv
+    // 转发给运行中的实例后退出; 回调里复用同一 route_open (main 已 pull → 每文件新建窗口).
+    // 注意日志: args 含 argv[0] (可执行文件), is_markdown_path 会自然过滤.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        for arg in &args {
+            if is_markdown_path(arg) {
+                file_windows::route_open(app, PathBuf::from(arg));
+            }
+        }
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .manage(pending)
-        .setup(|app| {
+        .setup(move |app| {
             // T06: 注入 RecentState 并 hydrate.
             app.manage(recent_svc::init_state());
             if let Err(e) = recent_svc::load_from_store(app.handle()) {
@@ -102,6 +131,13 @@ fn main() {
                     Err(e) => eprintln!("[set_icon] decode failed: {e}"),
                 }
             }
+
+            // T30 (R-36): 冷启动多选 argv 的附加文件 → 逐个建文档窗口.
+            // 绕过 route_open 的冷启动 main 路由 (附加文件要独立窗口, 不是覆盖 main).
+            // setup 在主线程, 可直接建窗.
+            for extra in extra_paths {
+                file_windows::open_or_focus(app.handle(), extra);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -122,7 +158,7 @@ fn main() {
             // 用户曾经看到的 "Command set_fullscreen not found" 正是由于遗漏注册.
             commands::export_html,
             commands::set_fullscreen,
-            // macOS 文件打开: 前端启动后主动拉一次.
+            // 文件打开: 前端启动后主动拉一次 (T30: 返回调用者窗口自己的 pending).
             commands::get_pending_open_file,
             // T24 (F-26): 在外部编辑器中打开当前文档.
             commands::open_in_external_editor,
@@ -159,9 +195,8 @@ fn main() {
                 on_opened(app_handle, urls);
             }
 
-            // 非 Apple/Android 平台: 暂时没有等价事件.
-            // Windows 的 file-association 重打开走 argv (冷启动相同路径),
-            // 由 std::env::args() 的循环处理, 不需要在这里 hook.
+            // 非 Apple/Android 平台: 热启动的二次双击由 single-instance 插件转发 argv
+            // (见 builder 链首位), 不经过 RunEvent::Opened.
             #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
             {
                 let _ = (app_handle, &event);
@@ -171,8 +206,9 @@ fn main() {
 
 /// 处理 macOS / iOS / Android 的 RunEvent::Opened 事件:
 ///   1. 把 file:// URL 转 PathBuf
-///   2. 过滤出 markdown 路径, 写入 PendingOpen 状态 (以备前端 cold-poll)
-///   3. emit("kite://open-file") 推送给已在前端 mount 的 App
+///   2. 过滤出 markdown 路径
+///   3. 交给 file_windows::route_open 统一路由 (T30):
+///      冷启动窗口期 → main pending + emit_to("main"); 热启动 → 新窗口/聚焦同路径窗口.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 fn on_opened(app_handle: &tauri::AppHandle, urls: &[tauri::Url]) {
     for url in urls {
@@ -187,11 +223,6 @@ fn on_opened(app_handle: &tauri::AppHandle, urls: &[tauri::Url]) {
         if !is_markdown_path(path.to_string_lossy().as_ref()) {
             continue;
         }
-        if let Some(state) = app_handle.try_state::<PendingOpen>() {
-            state.set(path.clone());
-        }
-        if let Err(e) = app_handle.emit("kite://open-file", path.to_string_lossy().to_string()) {
-            eprintln!("[file-open] emit failed: {e}");
-        }
+        file_windows::route_open(app_handle, path);
     }
 }

@@ -104,62 +104,126 @@ export const COMMON_LANG_KEYS: ReadonlyArray<keyof typeof COMMON_LANGS> =
 /**
  * CommonMark 会在插件阶段前吞掉 `\\[` / `\\(` 的反斜杠，因此在解析边界把它们
  * 规范化为 remark-math 原生分隔符。扫描器跳过 fenced code 与 inline code。
+ *
+ * 修复要点 (fix: math-display-with-line-break):
+ *   - 整块匹配扩成多行：`\[` / `\]` 不在同一行时（如 `\[` 独占首行、`\]` 独占末行）
+ *     也能被整块识别并改写为 `$$\n…\n$$`，避免落入字符级兜底。
+ *   - 字符级兜底加固：当 `\[` / `\( `前面紧跟另一个 `\`（即 `\\[4pt]` 这种 LaTeX
+ *     cases/aligned 换行+垂直间距指令）时跳过，避免把行距指令误识别为分隔符。
+ *
+ * 两阶段处理:
+ *   1. 整块 (block) 阶段：在非 fenced code 的连续行范围内做跨行 `\[ … \]` 匹配。
+ *   2. 字符 (char) 阶段：对剩余文本逐行字符级替换 `\( ` / `\)`（处理内联数学），
+ *      并对仍未被整块匹配的 `\[` / `\]` 做兜底（必须避开 fenced code 与 inline code）。
  */
 export function normalizeLatexDelimiters(markdown: string): string {
-  let fenced = false;
-  let fenceChar = '';
-  let fenceLength = 0;
-
-  return markdown
-    .split('\n')
-    .map((line) => {
-      const fence = line.match(/^\s*(`{3,}|~{3,})/);
-      if (fence) {
-        const marker = fence[1];
-        if (!fenced) {
-          fenced = true;
-          fenceChar = marker[0];
-          fenceLength = marker.length;
-        } else if (marker[0] === fenceChar && marker.length >= fenceLength) {
-          fenced = false;
+  // === 第一阶段: 把 markdown 切成 "代码块/普通段" 两类区间 ===
+  type Segment = { kind: 'code' | 'plain'; text: string };
+  const segments: Segment[] = [];
+  const lines = markdown.split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const fenceOpen = lines[i].match(/^(\s*)(`{3,}|~{3,})(.*)$/);
+    if (fenceOpen) {
+      const indent = fenceOpen[1];
+      const markerChar = fenceOpen[2][0];
+      const markerLen = fenceOpen[2].length;
+      const block: string[] = [lines[i]];
+      let j = i + 1;
+      let closed = false;
+      while (j < lines.length) {
+        block.push(lines[j]);
+        const closeMatch = lines[j].match(/^(\s*)(`{3,}|~{3,})\s*$/);
+        if (closeMatch && closeMatch[1].length === indent.length && closeMatch[2][0] === markerChar && closeMatch[2].length >= markerLen) {
+          closed = true;
+          j += 1;
+          break;
         }
-        return line;
+        j += 1;
       }
-      if (fenced) return line;
+      segments.push({ kind: 'code', text: block.join('\n') });
+      i = closed ? j : lines.length;
+      continue;
+    }
+    // 收集连续的非围栏行
+    const plain: string[] = [];
+    while (i < lines.length && !lines[i].match(/^\s*(`{3,}|~{3,})/)) {
+      plain.push(lines[i]);
+      i += 1;
+    }
+    segments.push({ kind: 'plain', text: plain.join('\n') });
+  }
 
-      const display = line.match(/^(\s*)\\\[([\s\S]*?)\\\]\s*$/);
-      if (display) {
-        return `${display[1]}$$\n${display[2].trim()}\n${display[1]}$$`;
-      }
+  // === 第二阶段: 在 plain 段内做跨行 `\[ … \]` 整块匹配 ===
+  const normalizeBlock = (text: string): string => {
+    const blockDisplay = /(^|\n)([ \t]*)\\\[([\s\S]*?)\\\](?=\n|$)/g;
+    return text.replace(blockDisplay, (_match, lead: string, indent: string, body: string) => {
+      // trim 首尾空白 + 行尾空白; 行间缩进保留
+      const trimmed = body.replace(/\n[ \t]+/g, '\n').replace(/^\s+|\s+$/g, '');
+      return `${lead}${indent}$$\n${trimmed}\n${indent}$$`;
+    });
+  };
 
-      let result = '';
-      let inlineTicks = 0;
-      for (let i = 0; i < line.length; i += 1) {
-        if (line[i] === '`') {
-          let run = 1;
-          while (line[i + run] === '`') run += 1;
-          inlineTicks = inlineTicks === 0 ? run : inlineTicks === run ? 0 : inlineTicks;
-          result += line.slice(i, i + run);
-          i += run - 1;
-          continue;
+  // === 第三阶段: 字符级兜底（仅作用于 plain 段；保留 fenced/inline code 跳过语义） ===
+  const normalizeInline = (text: string): string => {
+    let inlineFenced = false;
+    let fenceChar = '';
+    let fenceLength = 0;
+    return text
+      .split('\n')
+      .map((line) => {
+        const fence = line.match(/^\s*(`{3,}|~{3,})/);
+        if (fence) {
+          const marker = fence[1];
+          if (!inlineFenced) {
+            inlineFenced = true;
+            fenceChar = marker[0];
+            fenceLength = marker.length;
+          } else if (marker[0] === fenceChar && marker.length >= fenceLength) {
+            inlineFenced = false;
+          }
+          return line;
         }
-        if (inlineTicks === 0 && line[i] === '\\' && i + 1 < line.length) {
-          const delimiter = line[i + 1];
-          if (delimiter === '[' || delimiter === ']') {
-            result += '$$';
-            i += 1;
+        if (inlineFenced) return line;
+
+        let result = '';
+        let inlineTicks = 0;
+        for (let k = 0; k < line.length; k += 1) {
+          if (line[k] === '`') {
+            let run = 1;
+            while (line[k + run] === '`') run += 1;
+            inlineTicks = inlineTicks === 0 ? run : inlineTicks === run ? 0 : inlineTicks;
+            result += line.slice(k, k + run);
+            k += run - 1;
             continue;
           }
-          if (delimiter === '(' || delimiter === ')') {
-            result += '$';
-            i += 1;
-            continue;
+          if (inlineTicks === 0 && line[k] === '\\' && k + 1 < line.length) {
+            const delimiter = line[k + 1];
+            // 关键加固: 跳过 LaTeX 行距/换行指令 `\\[4pt]` / `\\`
+            // (前一个字符也是 `\` 时, 当前 `\` 是 LaTeX 续行, 不是数学分隔符).
+            const prevIsBackslash = k > 0 && line[k - 1] === '\\';
+            if (!prevIsBackslash) {
+              if (delimiter === '[' || delimiter === ']') {
+                result += '$$';
+                k += 1;
+                continue;
+              }
+              if (delimiter === '(' || delimiter === ')') {
+                result += '$';
+                k += 1;
+                continue;
+              }
+            }
           }
+          result += line[k];
         }
-        result += line[i];
-      }
-      return result;
-    })
+        return result;
+      })
+      .join('\n');
+  };
+
+  return segments
+    .map((seg) => (seg.kind === 'code' ? seg.text : normalizeInline(normalizeBlock(seg.text))))
     .join('\n');
 }
 

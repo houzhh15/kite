@@ -74,8 +74,26 @@ import { imageCache } from './lib/imageCache';
 import { setWindowTitle } from './lib/window';
 import { openInExternalEditor } from './lib/openInExternalEditor';
 import { pushToast } from './lib/toast';
-import { listen as tauriListen } from '@tauri-apps/api/event';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { setWikilinkLoadFile } from './lib/wikilink/loadFileRef';
+
+/**
+ * waitProgressHydrated — T30 (R-36): 等 progressStore hydrate 完成.
+ *
+ * 旧实现用 progressHydrated selector 驱动 restore effect; 合并为单一启动链后,
+ * restore 分支 (无 pending 时) 在这里订阅等待. 已 hydrate → 立即 resolve.
+ */
+function waitProgressHydrated(): Promise<void> {
+  if (useProgressStore.getState().hydrated) return Promise.resolve();
+  return new Promise((resolve) => {
+    const unsub = useProgressStore.subscribe((s) => {
+      if (s.hydrated) {
+        unsub();
+        resolve();
+      }
+    });
+  });
+}
 
 export default function App(): JSX.Element {
   const { t } = useTranslation(); // T18 (FR-02): 4 个 toast 文案通过 t('app.*') 取值.
@@ -143,104 +161,70 @@ export default function App(): JSX.Element {
     };
   }, [t]);
 
-  // T11: progressStore.hydrated=true 后, 一次性调 tryRestoreLastPath (FR-10).
-  const progressHydrated = useProgressStore((s) => s.hydrated);
-  const restoreAttemptedRef = useRef(false);
-  // T26+ (R-13 修复) 增量: 跨 effect 协调 open-file 已处理信号.
-  //   背景: 上一版 R-12 只解决了「getPendingOpenFile 抢 argv」的 race. 但还有个
-  //   时序 bug: progressStore hydrate 速度在 macOS / Windows 上不同. macOS 上
-  //   hydrate 足够快, restore effect 先跑抢先拿到 argv → 用 argv 跳过 restore.
-  //   Windows 上 hydrate 慢, open-file effect 先跑 loadFile(B.md) → 之后
-  //   hydrate 完成, restore effect 还是照样跑 → tryRestoreLastPath() 用
-  //   progress.lastPath = A.md 覆盖了 B.md. 用户看到上一个文档.
-  //   修法: open-file effect 成功 loadFile 时置 openFileHandledRef=true;
-  //         restore effect 跑之前先看这个 ref, 已处理就直接早返回, 不再
-  //         tryRestoreLastPath. 这样无论哪个 effect 先跑, 都不会互相覆盖.
+  // T30 (R-36) 启动链 — 把 R-12/R-13 的两个竞争 effect 合并成一条确定性链 (D5):
+  //   (1) 先注册 kite://open-file listen; (2) 再 await getPendingOpenFile (本窗口 pending);
+  //   (3) Some → loadFile; None → 等 progressStore hydrate → tryRestoreLastPath.
+  //
+  // 为什么能根治「偶发打开上一次文件」:
+  //   - 旧 open-file effect 是「先 pull 后注册 listen」: macOS 冷启动 odoc
+  //     (RunEvent::Opened, 到达时刻不确定) 若落在 pull 之后、listen 注册之前,
+  //     事件丢失, PendingOpen 已被 set 却没人接 → restore 用 progress.lastPath 顶上.
+  //   - 现在 listen 先于 pull: listen 之前到达的 → pending 还在, pull 能拿到;
+  //     listen 之后到达的 → 事件 handler 一定收得到. 任意时序都不丢.
+  //   - 事件 handler 先置 openFileHandledRef 再 loadFile (supersede 语义):
+  //     tryRestoreLastPath 的 inflight stamp 守卫 (R-08) 会放弃被覆盖的恢复结果.
+  //   - 多窗口 (T30): 每个窗口只 pull 自己 label 的 pending (D2); 新文档窗口建窗前
+  //     后端已写好 pending → 必然走 'open' 分支, 不会 restore 上一次文件.
+  //   - StrictMode: 启动链用 started ref 保证只跑一次 (ref 跨双挂载保留); listen 与
+  //     启动链同一 effect 同一链只注册一次, 因此 cleanup 不 unlisten — App 是根组件,
+  //     真正销毁 = 关窗 (webview 整体销毁, 监听自然消失).
+  const startupStartedRef = useRef(false);
   const openFileHandledRef = useRef(false);
-  // T26+ (R-12 修复) 增量: restore 之前先 peek PendingOpen.
-  //   原因: 用户从 Finder 双击 .md 启动 KITE, 冷启动 argv 已 cache 进 PendingOpen.
-  //   但 progressStore.hydrated 通常比 getPendingOpenFile IPC resolve 更快, 导致
-  //   tryRestoreLastPath 用 progress 里的「上次关闭时的文档」覆盖 macOS argv
-  //   指定的「用户当前想开的文件」.
-  //   修法: 两个 effect (这个 + 下方 open-file) 竞争 PendingOpen.take(); 拿到
-  //   Some 的直接 loadFile + skip restore; 拿到 None 的 no-op, 由对方接管.
   useEffect(() => {
-    if (!progressHydrated) return;
-    if (restoreAttemptedRef.current) return;
-    // T26+ (R-13 修复): 如果 open-file effect 已经处理过 argv, restore 不应再跑.
-    // 场景: Windows hydrate 慢, open-file 先 loadFile(B), hydrate 完成后
-    // restore effect 仍会触发; 这里早返回避免用 progress.lastPath 覆盖 B.
-    if (openFileHandledRef.current) return;
+    if (startupStartedRef.current) return;
+    startupStartedRef.current = true;
+    const handleOpenFile = (path: unknown): boolean => {
+      if (typeof path !== 'string' || path.length === 0) return false;
+      openFileHandledRef.current = true;
+      void loadFile(path);
+      return true;
+    };
     void (async () => {
+      // 1) 先注册热启动 listen — 保证之后任何时刻 emit 的事件都不会丢.
+      // T30 (R-36) 修复: 必须用 getCurrentWebviewWindow().listen (target =
+      // { kind: 'WebviewWindow', label }) 而不是 @tauri-apps/api/event 的默认 listen
+      // (target = Any). Any 监听器在 tauri 2.11.5 listener.rs match_any_or_filter 里
+      // 无条件匹配一切事件 → emit_to("main") 会投递到所有窗口的监听器 (违背 D4 窗口隔离).
+      // getCurrentWebviewWindow() 在非 Tauri 环境 (dev web / vitest) 可能同步抛错,
+      // 所以调用留在 try 内部, 保持静默降级.
+      try {
+        await getCurrentWebviewWindow().listen<string>('kite://open-file', (e) => {
+          handleOpenFile(e.payload);
+        });
+      } catch (err) {
+        // 非 Tauri 环境 (dev web / 测试) 预期失败, 静默降级.
+        console.debug('[open-file] listen:', err);
+      }
+      // 2) 再拉本窗口的 pending (冷启动启动文件 / 新文档窗口建窗前写入的文件).
       let pending: string | null = null;
       try {
         pending = await getPendingOpenFile();
-      } catch {
-        // ignore
-      }
-      restoreAttemptedRef.current = true;
-      const decision = resolveStartup({ pending, progressLoaded: true });
-      // 拿到 argv → 抢先 loadFile; 另一个 effect 拿到 None 时会 no-op.
-      // 拿到 None → 走 progress restore.
-      if (decision.action === "open") {
-        openFileHandledRef.current = true;
-        void loadFile(decision.path);
-        return;
-      }
-      // 二次防护: PendingOpen 被对方抢走 / 对方已完成 loadFile → 不要 restore.
-      if (openFileHandledRef.current) return;
-      void tryRestoreLastPath();
-    })();
-  }, [progressHydrated, tryRestoreLastPath, loadFile]);
-  // macOS "open-file" 集成 — 从 Finder 双击 .md 时由 Rust 侧把路径送到前端.
-  //   - 冷启动 (cold start): argv 已经被 Rust 侧 cache 进 PendingOpen.
-  //     这里 mount 时主动 pull 一次, Rust 内部 take() 保证读后即清.
-  //   - 热启动 (warm): app 已在跑, Rust 派发 RunEvent::Opened 后
-  //     emit("kite://open-file"). 这里 listen 这个事件持续生效.
-  // 两条路径汇合到 loadFile(path), 与 FileTree / RecentList 走同一份代码
-  // (runOpen / 写最近文件 / 写历史栈 全自动).
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    const onOpened = (path: string): void => {
-      if (typeof path === 'string' && path.length > 0) {
-        void loadFile(path);
-      }
-    };
-
-    void (async () => {
-      // 1) 冷启动 pull; 失败 (非 Tauri / 无挂起文件) 一律静默 —
-      //    dev / web 场景下这是预期行为, 不应该弹 toast.
-      //    T26+ (R-12 修复) 增量: 与 restore effect 竞争 PendingOpen.take().
-      //    如果 restore effect 先抢到了 (拿到 Some 并 skip restore), 我们这里
-      //    拿到 None — 此时 macOS argv 已由 restore 链路处理, 不再 loadFile.
-      try {
-        const path = await getPendingOpenFile();
-        if (typeof path === 'string' && path.length > 0) {
-          // T26+ (R-13 修复): 标记 open-file 已处理, restore effect 看到后早返回.
-          // 解决 Windows 上 progress hydrate 慢时 restore 用旧 progress 覆盖新文件.
-          openFileHandledRef.current = true;
-          onOpened(path);
-        }
-        // 拿到 None → restore effect 抢先 loadFile 了, 这里 no-op.
       } catch (err) {
         console.debug('[open-file] getPendingOpenFile:', err);
       }
-
-      // 2) 热启动 listen; 持续生效直到组件卸载.
-      try {
-        unlisten = await tauriListen<string>('kite://open-file', (e) => {
-          onOpened(e.payload);
-        });
-      } catch (err) {
-        console.debug('[open-file] listen:', err);
+      const decision = resolveStartup({ pending, progressLoaded: true });
+      if (decision.action === 'open') {
+        handleOpenFile(decision.path);
+        return;
       }
+      // 3) 无 pending → 等 progress hydrate → restore 上一次文件.
+      await waitProgressHydrated();
+      // 期间若事件抢先 loadFile (openFileHandledRef), 不再 restore.
+      if (openFileHandledRef.current) return;
+      void tryRestoreLastPath();
     })();
-
-    return () => {
-      if (unlisten) unlisten();
-    };
-    // loadFile 是 useMarkdownDoc 返回的稳定 useCallback, 这里只装一次.
-  }, [loadFile]);
+    // loadFile / tryRestoreLastPath 都是稳定 useCallback, 启动链只跑一次.
+  }, [loadFile, tryRestoreLastPath]);
 
   // T11: Reader 挂载完成后, 一次性调 restoreScrollAfterOpen.
   const restoreScrollOnceRef = useRef(false);

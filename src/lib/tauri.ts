@@ -527,17 +527,16 @@ export function exportHtml(args: ExportHtmlArgs): Promise<void> {
 }
 
 /**
- * getPendingOpenFile — macOS "open with KITE" 启动路径拉取.
+ * getPendingOpenFile — 本窗口的「待打开文件」拉取 (T30 / R-36: per-window pending).
  *
- * 来源: 在 macOS 上用户用 Finder "打开方式 → KITE" 打开 .md 文件时,
- * Rust 侧 (main.rs + pending_open.rs) 会把路径先 cache 进 PendingOpen 状态,
- * 这条命令让前端 mount 后主动 pull 一次. 返回 string (文件路径) 或 null.
+ * 来源: Rust 侧 (main.rs / pending_open.rs / services/file_windows.rs) 在冷启动 argv、
+ * macOS Finder 双击 (RunEvent::Opened) 或新建文档窗口时, 先按窗口 label 写入 pending,
+ * 由前端各窗口 mount 后主动 pull 一次. 返回本窗口的 string (文件路径) 或 null.
  *
- * 单次消费: Rust 内部 Mutex<Option<PathBuf>> 的 take() 保证读后即清,
- * 防止二次加载.
+ * 单次消费: Rust 内部按窗口 label 的 map take() 保证读后即清, 防止二次加载.
+ * 后端通过 CommandArg 注入调用者窗口, 前端 invoke 参数无需变化.
  *
  * 注意:
- * - 这是 macOS 专属路径; Windows / Linux 上永远返回 null, 不影响启动流程.
  * - 浏览器场景 (非 Tauri 环境): safeInvoke 会 reject 一个 IPCUnavailableError,
  *   顶层 .catch 静默 — 不要让它把启动 UI 喷红.
  */
