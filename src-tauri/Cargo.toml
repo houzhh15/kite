@@ -30,6 +30,11 @@ base64 = "0.22"
 # Web Clipboard API 在 Tauri WebView (WKWebView) 沙箱下返回 NotAllowedError, 不可用.
 clipboard-rs = "0.3"
 
+# T30 (R-36): 单实例插件 (Windows / Linux 热启动: 第二次双击转发 argv 给运行中的实例,
+# 不再起第二个进程). macOS 由 OS 保证单实例, 用 cfg 闸控避免无谓依赖.
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+tauri-plugin-single-instance = "2"
+
 [features]
 default = []
 

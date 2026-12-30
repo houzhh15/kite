@@ -24,3 +24,6 @@ pub mod exporter;
 pub mod file_fresh;
 // T29 (R-35): 系统剪贴板服务 (文件拷贝, 跨平台).
 pub mod clipboard;
+// T30 (R-36): 多窗口路由 — OS 级文件打开 → 新窗口/聚焦同路径窗口/冷启动路由 main.
+// 纯状态 (per-window pending / 去重表 / label 分配) 在 crate::pending_open.
+pub mod file_windows;

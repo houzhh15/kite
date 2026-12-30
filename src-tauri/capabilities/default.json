@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "T02 capabilities: granted dialog:default + core:default + opener:default (F-15 url opener). fs:* is intentionally NOT exposed to the frontend (NFR-SEC-03); all filesystem IO must flow through Rust commands.",
   "windows": [
-    "main"
+    "main",
+    "doc-*"
   ],
   "permissions": [
     "core:default",

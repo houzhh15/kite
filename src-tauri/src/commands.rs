@@ -28,7 +28,6 @@ use std::path::PathBuf;
 
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
 
 // Re-export so commands can name it without full path.
 use crate::services::recent_files::{self as recent_svc, RecentItem as ServiceRecentItem};
@@ -272,22 +271,22 @@ pub async fn resolve_image_path(base: String, rel: String) -> Result<String, App
 /// set_window_title — F-16 (T04 新增).
 ///
 /// - Input:  title (String); 空串 → 还原 "KITE"
-/// - Output: Ok(()), 调用 WebviewWindow::set_title.
-/// - 错误约定: Unknown (窗口句柄失效 / set_title 失败)
+/// - Output: Ok(()), 调用调用者窗口的 WebviewWindow::set_title.
+/// - 错误约定: Unknown (set_title 失败)
 ///   [对应 AC-FR07-1, AC-FR07-2, AC-FR07-3, AC-NFR05-1]
+///
+/// T30 (R-36) 多窗口: 由 `window: tauri::WebviewWindow` 参数注入调用者窗口 —
+/// 旧实现硬编码 get_webview_window("main")/首窗口, 多窗口下每个窗口的标题都会串到
+/// main 上. 前端 invoke 参数不变 (window 由 Tauri CommandArg 注入, 无需前端传).
 ///
 /// 安全: 仅作字符串拼接; 不解析 HTML / 不进 shell.
 #[tauri::command]
-pub async fn set_window_title(app: tauri::AppHandle, title: String) -> Result<(), AppError> {
+pub async fn set_window_title(window: tauri::WebviewWindow, title: String) -> Result<(), AppError> {
     let final_title = if title.is_empty() {
         "KITE".to_string()
     } else {
         format!("{title} - KITE")
     };
-    let window = app
-        .get_webview_window("main")
-        .or_else(|| app.webview_windows().values().next().cloned())
-        .ok_or_else(|| AppError::Unknown("main window not found".into()))?;
     window
         .set_title(&final_title)
         .map_err(|e| AppError::Unknown(format!("set_title failed: {e}")))?;
@@ -429,27 +428,19 @@ pub async fn open_in_external_editor(
 ///   - IO (E003): 当前窗口不存在 / 底层窗口对象方法调用失败.
 ///
 /// 实现:
-///   - 通过 `app.get_webview_window("main")` 拿到主窗口句柄;
+///   - 由 `window: tauri::WebviewWindow` 参数注入调用者窗口 (T30 多窗口: 旧实现
+///     硬编码 get_webview_window("main"), 多窗口下会对错误的窗口切全屏; 前端
+///     invoke 参数不变);
 ///   - 调用 Tauri 2 标准 API `WebviewWindow::set_fullscreen(bool)`,
 ///     跨平台一致工作 (macOS: native window.fullScreen / Windows: WM_FULLSCREEN /
 ///     Linux: _NET_WM_STATE_FULLSCREEN).
 ///   - 之后 `window.is_fullscreen()` 取真实窗口状态, 作为返回值.
 ///   - 与前端 `FullscreenButton` + `useFullscreen` 共同构成完整 FR-03 闭环 (AC-03-1~5).
-///
-/// 边界:
-///   - 若主窗口 label 不是 "main" (例如多窗口场景), 这里只覆盖默认主窗口.
-///     这与设计 §3.3.4 "main window" 限定一致.
 #[tauri::command]
 pub async fn set_fullscreen(
-    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     fullscreen: bool,
 ) -> Result<SetFullscreenResult, AppError> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "main webview window not found",
-        )))?;
     window
         .set_fullscreen(fullscreen)
         .map_err(|e| AppError::Io(std::io::Error::new(
@@ -504,11 +495,15 @@ fn parse_prefs_language(s: Option<&str>) -> crate::services::preferences::Langua
     }
 }
 
-// ----- macOS 文件打开命令 -----
+// ----- 文件打开命令 (T30 / R-36: per-window pending) -----
 //
-// get_pending_open_file: 前端启动后拉一次.
-// - 返回 Option<String>: Some(path) 表示有待打开文件, None 表示无.
-// - 读后即清: 内部 Mutex<Option<PathBuf>> 的 take(), 防止二次加载.
+// get_pending_open_file: 前端各窗口启动后拉一次.
+// - T30: 入参注入调用者窗口 (window: tauri::WebviewWindow), 只返回**本窗口**的 pending
+//   (D2: 旧实现是全局单槽 take(), 多窗口下会被别的窗口抢走).
+// - 返回 Option<String>: Some(path) 表示本窗口有待打开文件, None 表示无.
+// - 读后即清: 内部按 label 的 map remove(), 防止二次加载.
+// - main 窗口首次 pull 后置 main_pulled 标志 (D3): 之后的 OS 级打开走新建窗口,
+//   不再覆盖 main.
 // - 错误约定: 永远不返回 Err, 没有 path 也只是 None (避免无文件启动时被 toast 喷).
 //
 // 反序列化: 返回 Option<String>, serde 自动处理 null.
@@ -516,9 +511,16 @@ fn parse_prefs_language(s: Option<&str>) -> crate::services::preferences::Langua
 // 类型契约一致 (let pendingOpenFile: string | null = await getPendingOpenFile()).
 #[tauri::command]
 pub fn get_pending_open_file(
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, crate::pending_open::PendingOpen>,
 ) -> Option<String> {
-    state.take().map(|p| p.to_string_lossy().to_string())
+    let label = window.label().to_string();
+    let found = state.take_for(&label);
+    if label == crate::pending_open::MAIN_WINDOW {
+        // D3: main 前端首次 pull 完成 → 冷启动窗口期结束.
+        state.mark_main_pulled();
+    }
+    found.map(|p| p.to_string_lossy().to_string())
 }
 
 // ---------- 15b. get_file_fresh (T26 — R-12 修复) ----------
